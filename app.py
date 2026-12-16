@@ -4,30 +4,43 @@ import tensorflow as tf
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+import os
+import zipfile
+import gdown
 
+from pathlib import Path
 from PIL import Image
 from matplotlib.patches import Patch
 from matplotlib.colors import ListedColormap
 
-# Load trained model
-model = tf.keras.models.load_model("IDC_final_model.keras")
-
-# Load patient data
-patients_df = pd.read_csv("patients.csv")
-# Get available patient IDs
-patient_ids = sorted(
-    patients_df["patient"].astype(str).unique()
-)
 
 # Prediction threshold
 threshold = 0.5
+
+# Google Drive file ID
+DRIVE_FILE_ID = "1PSEVI59d03laKlPsIx0asphRa6J7XoIQ"
+
+
+# Load trained model
+@st.cache_resource
+def load_model():
+
+    return tf.keras.models.load_model("IDC_final_model.keras")
+
+
+model = load_model()
+
 
 # App title
 st.title("Breast Histopathology IDC Classification")
 
 st.write("Upload a histopathology image to predict IDC.")
 
-# Upload image
+
+# --------------------------------------------------
+# Individual Image Classification
+# --------------------------------------------------
+
 uploaded_file = st.file_uploader(
     "Upload an image",
     type=["jpg", "jpeg", "png"]
@@ -47,7 +60,10 @@ if uploaded_file is not None:
     img_array = np.expand_dims(img_array, axis=0)
 
     # Prediction
-    probability = model.predict(img_array, verbose=0)[0][0]
+    probability = model.predict(
+        img_array,
+        verbose=0
+    )[0][0]
 
     predicted_label = int(probability >= threshold)
 
@@ -61,7 +77,56 @@ if uploaded_file is not None:
 
     st.write(f"IDC Probability: {probability:.3f}")
 
-# Load and preprocess all image patches for a specific patient
+
+# --------------------------------------------------
+# Load Patient Data from Google Drive
+# --------------------------------------------------
+
+@st.cache_data(show_spinner=False)
+def load_patient_data():
+
+    zip_path = Path("patient_images.zip")
+    csv_path = Path("patients.csv")
+    images_path = Path("images")
+
+    # Download and extract dataset if needed
+    if not csv_path.exists() or not images_path.exists():
+
+        if not zip_path.exists():
+
+            with st.spinner("Downloading patient dataset..."):
+
+                downloaded_file = gdown.download(
+                    id=DRIVE_FILE_ID,
+                    output=str(zip_path),
+                    quiet=False
+                )
+
+                if downloaded_file is None:
+                    raise RuntimeError(
+                        "Could not download the dataset from Google Drive."
+                    )
+
+        with st.spinner("Extracting patient dataset..."):
+
+            with zipfile.ZipFile(zip_path, "r") as zip_ref:
+                zip_ref.extractall(".")
+
+    # Check required files
+    if not csv_path.exists():
+        raise FileNotFoundError("patients.csv was not found.")
+
+    if not images_path.exists():
+        raise FileNotFoundError("images folder was not found.")
+
+    patients_df = pd.read_csv(csv_path)
+
+    return patients_df
+
+
+# --------------------------------------------------
+# Load and preprocess patient images
+# --------------------------------------------------
 
 def load_patient_images(patient_df):
 
@@ -73,145 +138,218 @@ def load_patient_images(patient_df):
 
         image = image.resize((96, 96))
 
-        image = np.asarray(image, dtype="float32") / 255.0
+        image = np.asarray(
+            image,
+            dtype="float32"
+        ) / 255.0
 
         images.append(image)
 
     return np.array(images)
 
+
+# --------------------------------------------------
+# Patient Map
+# --------------------------------------------------
+
 st.header("Patient Map")
-# Select patient
-selected_patient = st.selectbox(
-    "Select Patient ID",
-    ["Choose a patient"] + patient_ids
-)
 
-if selected_patient == "Choose a patient":
-    st.info("Please select a patient to view the map.")
+# Initialize session state
+if "patient_map_loaded" not in st.session_state:
+    st.session_state.patient_map_loaded = False
 
-else:
-    # Get selected patient's images
-    patient_df = patients_df[
-        patients_df["patient"].astype(str) == selected_patient
-    ].copy()
 
-    st.write(f"Selected Patient: {selected_patient}")
-    st.write(f"Total Images: {len(patient_df)}")
+# Load patient data only when requested
+if st.button("Load Patient Map Data"):
 
-    if st.button("Show Patient Map"):
+    st.session_state.patient_map_loaded = True
 
-        if patient_df.empty:
-           st.warning("No images found for this patient.")
+
+if st.session_state.patient_map_loaded:
+
+    try:
+
+        with st.spinner("Loading patient data..."):
+
+            patients_df = load_patient_data()
+
+        # Get available patient IDs
+        patient_ids = sorted(
+            patients_df["patient"].astype(str).unique()
+        )
+
+        st.success("Patient data loaded successfully.")
+
+        # Select patient
+        selected_patient = st.selectbox(
+            "Select Patient ID",
+            ["Choose a patient"] + patient_ids
+        )
+
+        if selected_patient == "Choose a patient":
+
+            st.info("Please select a patient to view the map.")
 
         else:
-            # Load patient image patches
-            X_patient = load_patient_images(patient_df)
 
-            # Predict probabilities
-            prob = model.predict(
-                X_patient,
-                batch_size=64,
-                verbose=0
-                ).ravel()
+            # Get selected patient's images
+            patient_df = patients_df[
+                patients_df["patient"].astype(str) == selected_patient
+            ].copy()
 
-            # Apply threshold
-            pred = (prob >= threshold).astype(int)
+            st.write(f"Selected Patient: {selected_patient}")
+            st.write(f"Total Images: {len(patient_df)}")
 
-            # Extract x and y coordinates from image paths
-            xy = patient_df["path"].str.extract(
-                r"_x(\d+)_y(\d+)_class"
-                ).astype(int)
+            if st.button("Show Patient Map"):
 
-            gx = (xy[0] // 50).values
-            gy = (xy[1] // 50).values
+                if patient_df.empty:
 
-            # Shift coordinates to start from zero
-            gx = gx - gx.min()
-            gy = gy - gy.min()
+                    st.warning("No images found for this patient.")
 
-            # Determine map dimensions
-            shape = (gy.max() + 1, gx.max() + 1)
+                else:
 
-            # Get actual labels
-            labels = patient_df["label"].astype(int).values
+                    # Load patient image patches
+                    X_patient = load_patient_images(patient_df)
 
-            # Create actual map
-            actual = np.full(shape, np.nan)
-            actual[gy, gx] = labels
+                    # Predict probabilities
+                    prob = model.predict(
+                        X_patient,
+                        batch_size=64,
+                        verbose=0
+                    ).ravel()
 
-            # Compare actual labels with predictions
-            result = np.where(
-                labels == 1,
-                np.where(pred == 1, 3, 2),
-                np.where(pred == 1, 1, 0)
-                )
+                    # Apply threshold
+                    pred = (prob >= threshold).astype(int)
 
-            # Create predicted map
-            predicted = np.full(shape, np.nan)
-            predicted[gy, gx] = result
+                    # Extract x and y coordinates
+                    xy = patient_df["path"].str.extract(
+                        r"_x(\d+)_y(\d+)_class"
+                    ).astype(int)
 
-            # Colors for actual map
-            actual_cmap = ListedColormap(["blue", "lime"])
-            actual_cmap.set_bad("white")
+                    gx = (xy[0] // 50).values
+                    gy = (xy[1] // 50).values
 
-            # Colors for predicted map
-            pred_cmap = ListedColormap(["blue", "yellow", "red", "lime"])
-            pred_cmap.set_bad("white")
+                    # Shift coordinates to start from zero
+                    gx = gx - gx.min()
+                    gy = gy - gy.min()
 
-            # Calculate IDC percentages
-            actual_percentage = labels.mean() * 100
-            predicted_percentage = pred.mean() * 100
+                    # Determine map dimensions
+                    shape = (gy.max() + 1, gx.max() + 1)
 
-            # Create figure
-            fig, ax = plt.subplots(1, 2, figsize=(16, 8))
+                    # Get actual labels
+                    labels = patient_df["label"].astype(int).values
 
-            # Draw actual map
-            ax[0].imshow(actual, cmap=actual_cmap, vmin=0, vmax=1)
-            ax[0].set_title(f"Actual IDC: {actual_percentage:.1f}%")
-            actual_legend = [
+                    # Create actual map
+                    actual = np.full(shape, np.nan)
+                    actual[gy, gx] = labels
+
+                    # Compare actual labels with predictions
+                    result = np.where(
+                        labels == 1,
+                        np.where(pred == 1, 3, 2),
+                        np.where(pred == 1, 1, 0)
+                    )
+
+                    # Create predicted map
+                    predicted = np.full(shape, np.nan)
+                    predicted[gy, gx] = result
+
+                    # Colors for actual map
+                    actual_cmap = ListedColormap(["blue", "lime"])
+                    actual_cmap.set_bad("white")
+
+                    # Colors for predicted map
+                    pred_cmap = ListedColormap(
+                        ["blue", "yellow", "red", "lime"]
+                    )
+                    pred_cmap.set_bad("white")
+
+                    # Calculate IDC percentages
+                    actual_percentage = labels.mean() * 100
+                    predicted_percentage = pred.mean() * 100
+
+                    # Create figure
+                    fig, ax = plt.subplots(
+                        1,
+                        2,
+                        figsize=(16, 8)
+                    )
+
+                    # Draw actual map
+                    ax[0].imshow(
+                        actual,
+                        cmap=actual_cmap,
+                        vmin=0,
+                        vmax=1
+                    )
+
+                    ax[0].set_title(
+                        f"Actual IDC: {actual_percentage:.1f}%"
+                    )
+
+                    actual_legend = [
                         Patch(facecolor="blue", label="Non-IDC"),
                         Patch(facecolor="lime", label="IDC")
-                        ]
+                    ]
 
-            ax[0].legend(handles=actual_legend, loc="upper right")
+                    ax[0].legend(
+                        handles=actual_legend,
+                        loc="upper right"
+                    )
 
-            # Draw predicted map
-            ax[1].imshow(predicted, cmap=pred_cmap, vmin=0, vmax=3)
-            ax[1].set_title(f"Predicted IDC: {predicted_percentage:.1f}%")
-            pred_legend = [
+                    # Draw predicted map
+                    ax[1].imshow(
+                        predicted,
+                        cmap=pred_cmap,
+                        vmin=0,
+                        vmax=3
+                    )
+
+                    ax[1].set_title(
+                        f"Predicted IDC: {predicted_percentage:.1f}%"
+                    )
+
+                    pred_legend = [
                         Patch(facecolor="blue", label="TN"),
                         Patch(facecolor="yellow", label="FP"),
                         Patch(facecolor="red", label="FN"),
                         Patch(facecolor="lime", label="TP")
                     ]
 
-            ax[1].legend(handles=pred_legend, loc="upper right")
+                    ax[1].legend(
+                        handles=pred_legend,
+                        loc="upper right"
+                    )
 
-            # Hide axes
-            for a in ax:
-                a.axis("off")
+                    # Hide axes
+                    for a in ax:
+                        a.axis("off")
 
-            plt.tight_layout()
+                    plt.tight_layout()
 
-            # Display maps in Streamlit
-            st.pyplot(fig)
+                    # Display maps
+                    st.pyplot(fig)
 
-            plt.close(fig)
-        
-            # Calculate prediction results
-            tp = ((pred == 1) & (labels == 1)).sum()
-            fp = ((pred == 1) & (labels == 0)).sum()
-            fn = ((pred == 0) & (labels == 1)).sum()
-            tn = ((pred == 0) & (labels == 0)).sum()
+                    plt.close(fig)
 
-            # Display results
-            st.subheader("Patient Map Results")
+                    # Calculate prediction results
+                    tp = ((pred == 1) & (labels == 1)).sum()
+                    fp = ((pred == 1) & (labels == 0)).sum()
+                    fn = ((pred == 0) & (labels == 1)).sum()
+                    tn = ((pred == 0) & (labels == 0)).sum()
 
-            col1, col2, col3, col4 = st.columns(4)
+                    # Display results
+                    st.subheader("Patient Map Results")
 
-            col1.metric("TP", int(tp))
-            col2.metric("FP", int(fp))
-            col3.metric("FN", int(fn))
-            col4.metric("TN", int(tn))
+                    col1, col2, col3, col4 = st.columns(4)
 
-            st.write(f"Total Patches: {len(patient_df)}")
+                    col1.metric("TP", int(tp))
+                    col2.metric("FP", int(fp))
+                    col3.metric("FN", int(fn))
+                    col4.metric("TN", int(tn))
+
+                    st.write(f"Total Patches: {len(patient_df)}")
+
+    except Exception as e:
+
+        st.error(f"Could not load Patient Map data: {e}")
